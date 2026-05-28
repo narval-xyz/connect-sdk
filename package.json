@@ -1,6 +1,6 @@
 {
   "name": "@narval-xyz/connect",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Narval Connect SDK & Wagmi connector",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
     "type": "git",
     "url": "git+https://github.com/narval-xyz/connect-sdk.git"
   },
-  "files": ["dist", "README.md"],
+  "files": ["dist", "README.md", "CHANGELOG.md"],
   "homepage": "https://narval.xyz",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
