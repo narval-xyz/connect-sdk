@@ -54,5 +54,6 @@ const wagmiConfig = createConfig({
 
 - `clientId` (string, required): Your Narval client ID
 - `minimizedStyle` (string): Control the minimized widget style ('show' | 'hide')
+- `minimizeAfterSubmit` (boolean): Minimize the widget after a transaction is submitted, when no other transaction is pending user input (default: false)
 - `debug` show debug logging (default: false)
 - `env` 'sandbox' | 'production' (default: production)

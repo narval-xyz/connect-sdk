@@ -120,6 +120,11 @@ const resolveOrigin = (url: string): string | null => {
 export interface NarvalConnectWidgetConfig {
   clientId: string
   minimizedStyle?: 'show' | 'hide' | (string & NonNullable<unknown>)
+  /**
+   * When true, the widget minimizes itself after a transaction is submitted,
+   * provided no other transaction is still pending user input.
+   */
+  minimizeAfterSubmit?: boolean
   deepLinkToken?: string | null
   debug?: boolean
   env?: 'production' | 'sandbox' | 'development' | (string & NonNullable<unknown>)
@@ -157,6 +162,7 @@ export class NarvalConnectWidget {
       env: 'production',
       development: {},
       minimizedStyle: 'show',
+      minimizeAfterSubmit: false,
       debug: false,
       displayMode: 'iframe',
       access: null,
@@ -372,6 +378,9 @@ export class NarvalConnectWidget {
       }
       if (this.config.debug) {
         urlWithParams.searchParams.set('enableNarvalDebug', 'true')
+      }
+      if (this.config.minimizeAfterSubmit) {
+        urlWithParams.searchParams.set('minimizeAfterSubmit', 'true')
       }
       // If we want to open the widget in a specific UI state, add it as a query param
       if (uiState) {
