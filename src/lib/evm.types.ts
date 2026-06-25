@@ -3,15 +3,15 @@ import { z } from 'zod'
 export const TransactionAction = {
   ETH_SEND_TRANSACTION: 'eth_sendTransaction',
   ETH_SIGN_TYPED_DATA_V4: 'eth_signTypedData_v4',
-  PERSONAL_SIGN: 'personal_sign'
+  PERSONAL_SIGN: 'personal_sign',
+  SOL_SEND_TRANSACTION: 'sol_sendTransaction',
+  SOL_SIGN_MESSAGE: 'sol_signMessage'
 } as const
 export type TransactionAction = (typeof TransactionAction)[keyof typeof TransactionAction]
 
-export const hexSchema = z
-  .string()
-  .refine((value) => /^0x[0-9a-fA-F]*$/.test(value), {
-    message: 'value is an invalid hexadecimal'
-  }) as z.ZodType<`0x${string}`>
+export const hexSchema = z.string().refine((value) => /^0x[0-9a-fA-F]*$/.test(value), {
+  message: 'value is an invalid hexadecimal'
+}) as z.ZodType<`0x${string}`>
 
 /**
  * EIP-712 typed data field validation
@@ -98,11 +98,34 @@ export const ethSignTypedDataV4RequestSchema = z.object({
   params: typedDataParamsSchema
 })
 
+// Solana Parameters
+export const solanaTransactionParamsSchema = z.object({
+  from: z.string().describe('Base58 address of the account to sign with (case-sensitive; must be a required signer)'),
+  transaction: z.string().describe('Base64-encoded serialized Solana transaction')
+})
+
+export const solanaSignMessageParamsSchema = z.object({
+  from: z.string().describe('Base58 signer address'),
+  message: z.string().describe('Hex-encoded raw bytes to sign')
+})
+
+export const solSendTransactionRequestSchema = z.object({
+  method: z.literal('sol_sendTransaction'),
+  params: z.tuple([solanaTransactionParamsSchema])
+})
+
+export const solSignMessageRequestSchema = z.object({
+  method: z.literal('sol_signMessage'),
+  params: z.tuple([solanaSignMessageParamsSchema])
+})
+
 // Transaction Request - Discriminated Union
 export const transactionRequestSchema = z.discriminatedUnion('method', [
   ethSendTransactionRequestSchema,
   personalSignRequestSchema,
-  ethSignTypedDataV4RequestSchema
+  ethSignTypedDataV4RequestSchema,
+  solSendTransactionRequestSchema,
+  solSignMessageRequestSchema
 ])
 
 // Main Transaction Submit Request
