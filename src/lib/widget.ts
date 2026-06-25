@@ -1,28 +1,12 @@
 import { Account, ConnectGrantRequestAccess } from '../shared/shared.types.js'
 
-import { RpcResponse, RpcSchema, RpcTransport } from 'ox'
-import { toNumber } from 'ox/Hex'
-import * as Provider from 'ox/Provider'
-import * as RpcRequest from 'ox/RpcRequest'
-import { numberToHex } from 'viem'
-import {
-  EIP1193Error,
-  EIP1193ErrorCode,
-  READONLY_RPC_METHODS,
-  type ReadonlyRpcMethod
-} from '../shared/eip1193.types.js'
 import { removeSearchParams } from '../shared/location.util.js'
+import { EvmProvider, type Narval1193Provider } from './evm-provider.js'
 import { hasSession, setHasSession } from './has-session.storage.js'
 import {
   ConnectionDetails,
   ContinueGrantRequestData,
   ContinueGrantResponseData,
-  Eip1193AccountsChangedEventData,
-  Eip1193ChainChangedEventData,
-  Eip1193ConnectEventData,
-  Eip1193DisconnectEventData,
-  Eip1193RpcRequestData,
-  Eip1193RpcResponseData,
   ErrorResponseData,
   EventType,
   GetConnectionDetailsRequestData,
@@ -45,32 +29,10 @@ import { IframeWrapper } from './iframe.js'
 import { WidgetError } from './widget.exception.js'
 import type { IWindowWrapper } from './window-wrapper.interface.js'
 
-const PRODUCTION_REDIRECT_BASE_URL = 'https://api.narval.xyz'
+export type { Narval1193Provider } from './evm-provider.js'
+
 const PRODUCTION_WIDGET_BASE_URL = 'https://widget.narval.xyz'
-const SANDBOX_REDIRECT_BASE_URL = 'https://api-staging.narval.xyz'
-
 const DEFAULT_STATUS_MODE_POSITION = 'bottom_right'
-
-type NarvalWalletConnectParam = {
-  chains: number[]
-  provider?: string | undefined
-  access?: ConnectGrantRequestAccess[] | undefined
-}
-
-export type Narval1193Provider = Provider.Provider<{
-  includeEvents: true
-  schema:
-    | RpcSchema.Eth
-    | RpcSchema.From<{
-        Request: {
-          method: 'wallet_connect'
-          params: {
-            _narval?: NarvalWalletConnectParam
-          }[]
-        }
-        ReturnType: string[]
-      }>
-}>
 
 /**
  * The maximum number of attempts to send a handshake request to the parent
@@ -117,6 +79,32 @@ const resolveOrigin = (url: string): string | null => {
   }
 }
 
+/**
+ * A neutral, chain-agnostic session snapshot. The lifecycle (connect / restore /
+ * deep-link / iframe-pushed account changes) produces one of these and the widget
+ * emits it via `sessionChanged`. Consumers derive their chain-specific views from
+ * this — the EVM `EvmProvider` facade (chainId, EIP-1193 events) and the Solana
+ * Wallet Standard wallet (`change`) — and the widget core never touches
+ * `eth_chainId` or any EIP-1193 emitter.
+ */
+export type CoreSession = { accounts: Account[] }
+
+/**
+ * Events emitted by the widget's chain-agnostic core. Exactly one neutral
+ * lifecycle event (`sessionChanged`) plus a raw forwarding channel
+ * (`iframeEvent`): any pushed (non-response) iframe message the core does not
+ * itself own is forwarded verbatim to the facades, which interpret the ones they
+ * understand (the EVM facade handles `EIP1193_*`; a future chain handles its own).
+ * `iframeEvent` is a transport seam, not a chain concept — the core never inspects
+ * these payloads.
+ */
+type CoreEventMap = {
+  sessionChanged: CoreSession | null
+  iframeEvent: PostMessage
+}
+
+type CoreEventListener<K extends keyof CoreEventMap> = (payload: CoreEventMap[K]) => void
+
 export interface NarvalConnectWidgetConfig {
   clientId: string
   minimizedStyle?: 'show' | 'hide' | (string & NonNullable<unknown>)
@@ -139,14 +127,53 @@ export interface NarvalConnectWidgetConfig {
   readonlyRpcMap?: Record<number, string> | undefined
 }
 
+/**
+ * `NarvalConnectWidget` — the chain-agnostic host of the Connect SDK.
+ *
+ * Owns the iframe/window lifecycle (`open`/`destroy`/handshake), the postMessage
+ * transport (`sendRequest` + request/response correlation), and the session
+ * lifecycle (`connect`/`restore`/`deep-link`/grant flow + `getConnectionDetails`).
+ *
+ * The core has **zero chain concepts**: it never calls `eth_chainId`, never emits
+ * an EIP-1193 event, and never enumerates chain-specific message types. Whenever
+ * the session changes it emits the single neutral event
+ * `sessionChanged(session | null)`; any other pushed iframe event is forwarded
+ * verbatim via `iframeEvent` for the facades to interpret.
+ *
+ * The chain surface lives on top of the core, not in it: the EVM surface (the ox
+ * EIP-1193 `eip1193Provider`, its emitter, the `request()` dispatch, readonly RPC)
+ * is the {@link EvmProvider}; the Solana surface is the Wallet Standard wallet
+ * (`@narval-xyz/connect/solana`'s `createNarvalWallet`), which calls the
+ * core's chain-agnostic `connect`/`disconnect`/`request` directly — there is no
+ * Solana provider class. See ai/decisions/connect-sdk-multichain.md §2.
+ */
 export class NarvalConnectWidget {
   debug = false
+  private config: Required<NarvalConnectWidgetConfig>
   private windowWrapper: IWindowWrapper | null = null
   private handshakeCompleted = false
-  private config: Required<NarvalConnectWidgetConfig>
   private verifiedOrigin: string | null = null
   private trustedWidgetWindow: Window | null = null
-  private readonlyRpcMap: Record<number, string>
+
+  private listeners: { [K in keyof CoreEventMap]: Set<CoreEventListener<K>> } = {
+    sessionChanged: new Set(),
+    iframeEvent: new Set()
+  }
+
+  /**
+   * The EVM facade over this widget core. Owns the ox EIP-1193 provider, the
+   * emitter, the `request()` dispatch, the readonly RPC map, and the bridge from
+   * the core's neutral `sessionChanged`/`iframeEvent` to the EVM emitter.
+   */
+  private evm: EvmProvider
+
+  public eip1193Provider: Narval1193Provider
+
+  constructorPromise: Promise<void> | null = null
+
+  // Map to track pending requests
+  private pendingRequests = new Map<string, { resolve: (value: any) => void; reject: (reason?: any) => void }>()
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private log(...args: any[]): void {
     if (this.config.debug) {
@@ -154,8 +181,6 @@ export class NarvalConnectWidget {
       console.log('[WidgetParent]', ...args)
     }
   }
-
-  constructorPromise: Promise<void> | null = null
 
   constructor(config: NarvalConnectWidgetConfig) {
     this.config = {
@@ -174,7 +199,16 @@ export class NarvalConnectWidget {
       ...config
     }
     this.debug = this.config.debug
-    this.readonlyRpcMap = this.config.readonlyRpcMap || {}
+    this.handleMessage = this.handleMessage.bind(this)
+
+    // The EVM facade wires the bridge (sessionChanged → connect{chainId},
+    // iframe-pushed EIP-1193 events → emitter) and the disconnect handler over
+    // this core. The core itself never touches the EVM surface.
+    this.evm = new EvmProvider(this, {
+      readonlyRpcMap: this.config.readonlyRpcMap || {},
+      debug: this.config.debug
+    })
+    this.eip1193Provider = this.evm.provider
 
     // Security warning when debug mode is enabled
     if (this.config.debug && typeof window !== 'undefined' && typeof console !== 'undefined') {
@@ -190,9 +224,45 @@ export class NarvalConnectWidget {
       return
     }
 
-    this.handleMessage = this.handleMessage.bind(this)
+    // NOTE: Solana wallet-standard registration is the *consumer's*
+    // responsibility — see `@narval-xyz/connect/solana`'s
+    // `registerNarvalWallet({ widget })`. Auto-registering
+    // here would force EVM-only dApps to pull `@solana/wallet-standard-chains`,
+    // `@wallet-standard/*`, and `bs58` into their bundle just by importing the
+    // core widget — defeating the per-subpath tree-shaking the SDK is designed
+    // around. EVM injection (EIP-1193 / EIP-6963) is unaffected.
 
-    this.constructorPromise = this.asyncInstantiation()
+    this.constructorPromise = this.start()
+  }
+
+  // ---------------------------------------------------------------------------
+  // Neutral event emitter
+  // ---------------------------------------------------------------------------
+
+  public on<K extends keyof CoreEventMap>(event: K, listener: CoreEventListener<K>): void {
+    this.listeners[event].add(listener)
+  }
+
+  public off<K extends keyof CoreEventMap>(event: K, listener: CoreEventListener<K>): void {
+    this.listeners[event].delete(listener)
+  }
+
+  private emit<K extends keyof CoreEventMap>(event: K, payload: CoreEventMap[K]): void {
+    for (const listener of this.listeners[event]) {
+      listener(payload)
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bootstrap
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Kicks off the async instantiation (deep-link then restore). Returns the
+   * promise so callers can await readiness (`constructorPromise`).
+   */
+  public start(): Promise<void> {
+    return this.asyncInstantiation()
   }
 
   private async asyncInstantiation(): Promise<void> {
@@ -206,7 +276,7 @@ export class NarvalConnectWidget {
     }
   }
 
-  private async checkForDeepLinkToken(): Promise<void | { accounts: Account[] }> {
+  private async checkForDeepLinkToken(): Promise<void | CoreSession> {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
       this.log('Not in a browser')
       return
@@ -227,6 +297,10 @@ export class NarvalConnectWidget {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Session lifecycle
+  // ---------------------------------------------------------------------------
+
   public async hasExistingSession(): Promise<boolean> {
     await this.constructorPromise
     return hasSession(this.config.clientId)
@@ -238,10 +312,17 @@ export class NarvalConnectWidget {
    *
    * This queries the iframe widget's session store via postMessage. Sensitive
    * fields (access tokens, private keys, manage tokens) are never exposed.
+   *
+   * Public callers wait on the startup deep-link/restore (`constructorPromise`)
+   * before querying; internal lifecycle callers use {@link fetchConnectionDetails}
+   * directly to preserve their original (pre-merge) timing.
    */
   public async getConnectionDetails(): Promise<ConnectionDetails | undefined> {
     await this.constructorPromise
+    return this.fetchConnectionDetails()
+  }
 
+  private async fetchConnectionDetails(): Promise<ConnectionDetails | undefined> {
     if (!hasSession(this.config.clientId)) {
       return undefined
     }
@@ -256,7 +337,7 @@ export class NarvalConnectWidget {
     return response ?? undefined
   }
 
-  private async checkForExistingSession(): Promise<void> {
+  public async checkForExistingSession(): Promise<void> {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
       this.log('Not in a browser')
       return
@@ -282,19 +363,272 @@ export class NarvalConnectWidget {
       })
       this.log('Restore session response received', response)
 
-      const provider = this.eip1193Provider
       if (response?.accounts && response.accounts.length > 0) {
         this.log('Found existing valid session, skipping grant flow')
-        const chainId = await provider.request({ method: 'eth_chainId' })
-        this.eip1193Emitter.emit('connect', { chainId })
+        // The session changed — emit the neutral event. The EVM bridge derives
+        // the EIP-1193 `connect{chainId}` from the restored accounts (EVM
+        // accounts carry a numeric `chain`; Solana accounts don't), rather than
+        // calling the EVM-only `eth_chainId`, which throws when the active account
+        // is Solana.
+        this.emit('sessionChanged', { accounts: response.accounts })
       } else {
         // Ensure we are disconnected since we can't get any accounts.
         // This sends Widget the disconnect request, which clears internal state,
         // and then emits back to the parent (here) to clear the hasSession state.
-        await provider.request({ method: 'wallet_disconnect' })
+        await this.disconnect()
       }
     }
   }
+
+  /**
+   * Public connect entrypoint. Restores an existing session if one is already
+   * active, otherwise runs the grant flow (`initConnect`).
+   *
+   * The reuse branch matters because the widget restores a persisted session on
+   * startup (`checkForExistingSession`); calling `initConnect` while that restore
+   * is in flight would `open()` a SECOND iframe at `/connect` and start a second
+   * handshake that races it ("Handshake failed: maximum attempts reached").
+   * Reading the restored session via `fetchConnectionDetails()` waits on the
+   * in-flight handshake instead — no race, no grant prompt. The guard lives here
+   * in the core so every surface (the wagmi connector, the Solana Wallet Standard
+   * wallet) is safe. Behaviour-preserving for EVM: the wagmi connector's `isAuthorized`
+   * reconnect path reads accounts rather than calling `connect` on a live session.
+   */
+  public async connect(opts: {
+    chains?: number[] | undefined
+    networks?: string[] | undefined
+    provider?: string | undefined
+    access?: ConnectGrantRequestAccess[] | undefined
+  }): Promise<CoreSession> {
+    if (hasSession(this.config.clientId)) {
+      const details = await this.fetchConnectionDetails()
+      if (details?.accounts && details.accounts.length > 0) {
+        // Reuse the restored session. Do NOT re-emit `sessionChanged` — the
+        // startup restore already emitted it; just hand the accounts back.
+        return { accounts: details.accounts }
+      }
+      // Session flag set but no accounts (expired/cleared) — fall through to grant.
+    }
+    return this.initConnect(opts)
+  }
+
+  private async initConnect({
+    chains,
+    networks,
+    provider,
+    access
+  }: {
+    chains?: number[] | undefined
+    networks?: string[] | undefined
+    provider?: string | undefined
+    access?: ConnectGrantRequestAccess[] | undefined
+  }): Promise<CoreSession> {
+    const widgetBaseUrl = this.getWidgetBaseUrl()
+    const clientConnectUrl = `${widgetBaseUrl}/connect`
+
+    // Open the widget
+    this.open(clientConnectUrl)
+
+    // Wait for the widget to be ready and handshake to complete
+    await this.waitForHandshake()
+
+    const accessRequest = access || this.config.access || undefined
+
+    // The grant request's top-level `networks` MUST be a superset of every
+    // network named across `access[].networks` — the backend rejects the grant
+    // otherwise (apps/armory access-network-mapper.util.ts). A shared widget
+    // carries a COMBINED `access` (e.g. one EVM entry + one Solana entry) while
+    // each surface's connect() only passes its own chain's networks (the Solana
+    // wallet passes Solana clusters, the wagmi connector passes EVM nets). Fold
+    // the access networks into the request set so the two stay consistent and a
+    // SINGLE grant can cover every requested chain.
+    const accessNetworks = accessRequest?.flatMap((a) => a.networks ?? []) ?? []
+    const networksUnion = Array.from(new Set([...(networks ?? []), ...accessNetworks]))
+    const requestNetworks = networksUnion.length > 0 ? networksUnion : networks
+
+    const { accounts } = await this.grantFlow({ chains, networks: requestNetworks, provider, access: accessRequest })
+
+    setHasSession(true, this.config.clientId)
+    this.emit('sessionChanged', { accounts })
+    return { accounts }
+  }
+
+  private async deepLink({
+    deepLinkToken,
+    access
+  }: {
+    deepLinkToken: string
+    access?: ConnectGrantRequestAccess[] | undefined
+  }): Promise<CoreSession> {
+    this.log('Starting deep link')
+
+    const widgetBaseUrl = this.getWidgetBaseUrl()
+    const clientConnectUrl = `${widgetBaseUrl}/deep-link`
+
+    // Open the widget
+    this.open(clientConnectUrl)
+
+    // Wait for the widget to be ready and handshake to complete
+    await this.waitForHandshake()
+
+    const { accounts } = await this.grantFlow({ deepLinkToken, access })
+
+    setHasSession(true, this.config.clientId)
+
+    // The session changed — emit the neutral event. The EVM bridge derives the
+    // EIP-1193 `connect` chainId from the granted accounts (EVM accounts carry a
+    // numeric `chain`; Solana accounts don't) instead of the EVM-only
+    // `eth_chainId`, which throws on a Solana session.
+    this.emit('sessionChanged', { accounts })
+    return { accounts }
+  }
+
+  private async grantFlow({
+    chains,
+    networks,
+    provider,
+    access,
+    deepLinkToken
+  }: {
+    deepLinkToken?: string | undefined
+    chains?: number[] | undefined
+    networks?: string[] | undefined
+    provider?: string | undefined
+    access?: ConnectGrantRequestAccess[] | undefined
+  }): Promise<CoreSession> {
+    this.log('Starting grant flow')
+
+    const { redirectUrl, accounts } = await this.startGrant({ chains, networks, provider, access, deepLinkToken })
+
+    if (redirectUrl && !this.isRedirectUrlAllowed(redirectUrl)) {
+      this.log('Blocked redirect URL for environment', { redirectUrl, env: this.config.env })
+      throw new WidgetError({
+        status: 400,
+        errorCode: 'invalid_redirect_url',
+        message: 'Redirect URL is not allowed for the current environment.'
+      })
+    }
+
+    if (redirectUrl) {
+      const newWindow = window.open(redirectUrl || 'about:blank', '_blank')
+
+      if (!newWindow || newWindow.closed || typeof newWindow.closed === 'undefined') {
+        this.log('Popup was blocked by browser')
+        throw new WidgetError({
+          status: 500,
+          errorCode: 'popup_blocked',
+          message: 'Popup blocked. Please allow popups for this site.'
+        })
+      }
+      // Prevent the popup from accessing the parent window
+      newWindow.opener = null
+
+      const { accounts } = await this.continueGrant()
+
+      return { accounts }
+    }
+
+    if (accounts) {
+      return { accounts }
+    }
+
+    this.log('No redirect URL or accounts received from grant flow')
+
+    return { accounts: [] }
+  }
+
+  private async startGrant({
+    chains,
+    networks,
+    provider,
+    access,
+    deepLinkToken
+  }: {
+    deepLinkToken?: string | undefined
+    chains?: number[] | undefined
+    networks?: string[] | undefined
+    provider?: string | undefined
+    access?: ConnectGrantRequestAccess[] | undefined
+  }): Promise<StartGrantResponseData> {
+    this.log('Sending start grant request', this.pendingRequests)
+
+    return this.sendRequest<StartGrantRequestData, StartGrantResponseData>({
+      type: MessageType.START_GRANT_REQUEST,
+      data: { deepLinkToken, chains, networks, provider, access }
+    })
+  }
+
+  private isRedirectUrlAllowed(redirectUrl?: string | null): boolean {
+    if (!redirectUrl) {
+      return false
+    }
+
+    if (this.config.env === 'development') {
+      return true
+    }
+
+    const allowedBase = this.config.env === 'sandbox' ? SANDBOX_REDIRECT_BASE_URL : PRODUCTION_REDIRECT_BASE_URL
+
+    try {
+      const origin = resolveOrigin(redirectUrl)
+      return origin === allowedBase
+    } catch (error) {
+      this.log('Failed to validate redirect URL', { redirectUrl, error })
+      return false
+    }
+  }
+
+  private async continueGrant(): Promise<ContinueGrantResponseData> {
+    return this.sendRequest<ContinueGrantRequestData, ContinueGrantResponseData>({
+      type: MessageType.CONTINUE_GRANT_REQUEST,
+      data: undefined
+    })
+  }
+
+  /**
+   * Disconnect the active session via the neutral `END_SESSION_REQUEST` — a
+   * fire-and-forget message (it has no response by design). The iframe's handler
+   * runs its full teardown, which emits `CONNECTION_EXIT`; the core handles that
+   * (`sessionChanged(null)` + clears `hasSession` + destroys the iframe), and the
+   * EVM facade derives its disconnect from the same teardown's pushed events. The
+   * core no longer routes disconnect through the EVM `wallet_disconnect` RPC.
+   */
+  public async disconnect(): Promise<void> {
+    await this.waitForHandshake()
+    this.postMessage({
+      type: MessageType.END_SESSION_REQUEST,
+      requestId: this.generateRequestId(),
+      data: undefined
+    })
+  }
+
+  /**
+   * Low-level transport entrypoint for facades. Sends a typed request to the
+   * iframe and returns the (schema-parsed) response. Pass `{ timeout: null }` for
+   * requests that must not time out (e.g. EVM RPC); defaults to a finite timeout.
+   * The core stays ignorant of message semantics — the caller owns the policy.
+   */
+  public async request<Q>(type: MessageType, data: unknown, opts: { timeout?: number | null } = {}): Promise<Q> {
+    const timeout = opts.timeout !== undefined ? opts.timeout : DEFAULT_REQUEST_TIMEOUT
+    return this.sendRequest<unknown, Q>({ type, data, timeout })
+  }
+
+  /**
+   * Send a transaction to the iframe
+   * @param transaction - The transaction to send
+   * @returns Promise that resolves with the transactionId
+   */
+  public async sendTransaction(transaction: SendTransactionRequestData): Promise<SendTransactionRequestResponseData> {
+    return this.request<SendTransactionRequestResponseData>(MessageType.SEND_TRANSACTION_REQUEST, transaction)
+  }
+
+  public setReadonlyRpcMap(readonlyRpcMap: Record<number, string>): void {
+    this.evm.setReadonlyRpcMap(readonlyRpcMap)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Window / iframe lifecycle
+  // ---------------------------------------------------------------------------
 
   public getWidgetBaseUrl(): string {
     const override = this.config.development?.widgetBaseUrl
@@ -554,6 +888,10 @@ export class NarvalConnectWidget {
     this.windowWrapper.postMessage(message, origin)
   }
 
+  // ---------------------------------------------------------------------------
+  // Transport / incoming-message router
+  // ---------------------------------------------------------------------------
+
   private async handleMessage(event: MessageEvent<PostMessage>): Promise<void> {
     if ((event as any).data?.target === 'metamask-inpage') return
     this.log(`Received message from origin ${event.origin}`, event)
@@ -598,32 +936,8 @@ export class NarvalConnectWidget {
         case EventType.CONNECTION_EXIT: {
           this.destroy()
           setHasSession(false, this.config.clientId)
-          break
-        }
-
-        // EIP-1193 events from child widget - just forward to ox emitter
-        case EventType.EIP1193_CONNECT: {
-          const data = Eip1193ConnectEventData.parse(message.data)
-          this.eip1193Emitter.emit('connect', { chainId: data.chainId as `0x${string}` })
-          break
-        }
-
-        case EventType.EIP1193_DISCONNECT: {
-          const data = Eip1193DisconnectEventData.parse(message.data)
-          const error = new Provider.ProviderRpcError(data.code, data.message)
-          this.eip1193Emitter.emit('disconnect', error)
-          break
-        }
-
-        case EventType.EIP1193_ACCOUNTS_CHANGED: {
-          const data = Eip1193AccountsChangedEventData.parse(message.data)
-          this.eip1193Emitter.emit('accountsChanged', data.accounts as `0x${string}`[])
-          break
-        }
-
-        case EventType.EIP1193_CHAIN_CHANGED: {
-          const data = Eip1193ChainChangedEventData.parse(message.data)
-          this.eip1193Emitter.emit('chainChanged', data.chainId as `0x${string}`)
+          // The session ended — emit the neutral event so facades clear their view.
+          this.emit('sessionChanged', null)
           break
         }
 
@@ -633,184 +947,16 @@ export class NarvalConnectWidget {
           break
 
         default:
-          this.log(`Unhandled message type: ${message.type}`)
+          // Any other pushed (non-response) event is chain-specific and not a
+          // core concern. Forward it verbatim; the facades pick the ones they
+          // understand (the EVM facade interprets EIP1193_*). The core never
+          // enumerates chain-specific message types.
+          this.emit('iframeEvent', message)
       }
     } catch (error) {
       this.log('Error handling message', { error, event })
       return
     }
-  }
-
-  // Map to track pending requests
-  private pendingRequests = new Map<string, { resolve: (value: any) => void; reject: (reason?: any) => void }>()
-
-  private async initConnect({
-    chains,
-    provider,
-    access
-  }: {
-    chains?: number[] | undefined
-    provider?: string | undefined
-    access?: ConnectGrantRequestAccess[] | undefined
-  }): Promise<{ accounts: Account[] }> {
-    const widgetBaseUrl = this.getWidgetBaseUrl()
-    const clientConnectUrl = `${widgetBaseUrl}/connect`
-
-    // Open the widget
-    this.open(clientConnectUrl)
-
-    // Wait for the widget to be ready and handshake to complete
-    await this.waitForHandshake()
-
-    const accessRequest = access || this.config.access || undefined
-
-    const { accounts } = await this.grantFlow({ chains, provider, access: accessRequest })
-    const chainId = accounts[0]?.chain
-
-    setHasSession(true, this.config.clientId)
-    if (chainId) {
-      this.eip1193Emitter.emit('connect', { chainId: numberToHex(chainId) })
-    }
-    return { accounts }
-  }
-
-  private async deepLink({
-    deepLinkToken,
-    access
-  }: {
-    deepLinkToken: string
-    access?: ConnectGrantRequestAccess[] | undefined
-  }): Promise<{ accounts: Account[] }> {
-    this.log('Starting deep link')
-
-    const widgetBaseUrl = this.getWidgetBaseUrl()
-    const clientConnectUrl = `${widgetBaseUrl}/deep-link`
-
-    // Open the widget
-    this.open(clientConnectUrl)
-
-    // Wait for the widget to be ready and handshake to complete
-    await this.waitForHandshake()
-
-    const { accounts } = await this.grantFlow({ deepLinkToken, access })
-
-    setHasSession(true, this.config.clientId)
-
-    // Get the chainId from the provider/widget so we aren't making it up here.
-    const provider = this.eip1193Provider
-    const chainId = await provider.request({ method: 'eth_chainId' })
-    this.eip1193Emitter.emit('connect', { chainId })
-    return { accounts }
-  }
-
-  private async grantFlow({
-    chains,
-    provider,
-    access,
-    deepLinkToken
-  }: {
-    deepLinkToken?: string | undefined
-    chains?: number[] | undefined
-    provider?: string | undefined
-    access?: ConnectGrantRequestAccess[] | undefined
-  }): Promise<{ accounts: Account[] }> {
-    this.log('Starting grant flow')
-
-    const { redirectUrl, accounts } = await this.startGrant({ chains, provider, access, deepLinkToken })
-
-    if (redirectUrl && !this.isRedirectUrlAllowed(redirectUrl)) {
-      this.log('Blocked redirect URL for environment', { redirectUrl, env: this.config.env })
-      throw new WidgetError({
-        status: 400,
-        errorCode: 'invalid_redirect_url',
-        message: 'Redirect URL is not allowed for the current environment.'
-      })
-    }
-
-    if (redirectUrl) {
-      const newWindow = window.open(redirectUrl || 'about:blank', '_blank')
-
-      if (!newWindow || newWindow.closed || typeof newWindow.closed === 'undefined') {
-        this.log('Popup was blocked by browser')
-        throw new WidgetError({
-          status: 500,
-          errorCode: 'popup_blocked',
-          message: 'Popup blocked. Please allow popups for this site.'
-        })
-      }
-      // Prevent the popup from accessing the parent window
-      newWindow.opener = null
-
-      const { accounts } = await this.continueGrant()
-
-      return { accounts }
-    }
-
-    if (accounts) {
-      return { accounts }
-    }
-
-    this.log('No redirect URL or accounts received from grant flow')
-
-    return { accounts: [] }
-  }
-
-  private async startGrant({
-    chains,
-    provider,
-    access,
-    deepLinkToken
-  }: {
-    deepLinkToken?: string | undefined
-    chains?: number[] | undefined
-    provider?: string | undefined
-    access?: ConnectGrantRequestAccess[] | undefined
-  }): Promise<StartGrantResponseData> {
-    this.log('Sending start grant request', this.pendingRequests)
-
-    return this.sendRequest<StartGrantRequestData, StartGrantResponseData>({
-      type: MessageType.START_GRANT_REQUEST,
-      data: { deepLinkToken, chains, provider, access }
-    })
-  }
-
-  private isRedirectUrlAllowed(redirectUrl?: string | null): boolean {
-    if (!redirectUrl) {
-      return false
-    }
-
-    if (this.config.env === 'development') {
-      return true
-    }
-
-    const allowedBase = this.config.env === 'sandbox' ? SANDBOX_REDIRECT_BASE_URL : PRODUCTION_REDIRECT_BASE_URL
-
-    try {
-      const origin = resolveOrigin(redirectUrl)
-      return origin === allowedBase
-    } catch (error) {
-      this.log('Failed to validate redirect URL', { redirectUrl, error })
-      return false
-    }
-  }
-
-  private async continueGrant(): Promise<ContinueGrantResponseData> {
-    return this.sendRequest<ContinueGrantRequestData, ContinueGrantResponseData>({
-      type: MessageType.CONTINUE_GRANT_REQUEST,
-      data: undefined
-    })
-  }
-
-  /**
-   * Send a transaction to the iframe
-   * @param transaction - The transaction to send
-   * @returns Promise that resolves with the transactionId
-   */
-  public async sendTransaction(transaction: SendTransactionRequestData): Promise<SendTransactionRequestResponseData> {
-    return this.sendRequest<SendTransactionRequestData, SendTransactionRequestResponseData>({
-      type: MessageType.SEND_TRANSACTION_REQUEST,
-      data: transaction
-    })
   }
 
   private async sendRequest<T, Q>({
@@ -964,141 +1110,7 @@ export class NarvalConnectWidget {
       })
     }
   }
-
-  private requestStore = RpcRequest.createStore()
-
-  // Instantiate a Provider Emitter.
-  private eip1193Emitter = Provider.createEmitter()
-  private getEip1193Provider(): Narval1193Provider {
-    return Provider.from({
-      ...this.eip1193Emitter,
-      request: async (r) => {
-        const request = this.requestStore.prepare(r as any)
-        const rpcMethod = request.method as string
-
-        // Check if this is a readonly RPC method that we can handle directly
-        if (Object.values(READONLY_RPC_METHODS).includes(rpcMethod as ReadonlyRpcMethod)) {
-          // TODO: get chainId without having to fetch it from the widget every time.
-          const chainId = await this.getEip1193Provider().request({ method: 'eth_chainId' })
-          return await this.makeReadonlyRpcCall(toNumber(chainId), rpcMethod, request.params as unknown[])
-        }
-
-        // NOTE: For provider discovery, dApps should use EIP-6963 (Multi Injected Provider Discovery)
-        // instead of custom methods. EIP-6963 uses window events to announce and discover providers.
-        // See: https://eips.ethereum.org/EIPS/eip-6963
-
-        // wallet_connect is special - handle it entirely in the parent
-        if (rpcMethod === 'wallet_connect') {
-          try {
-            const params = request.params as { _narval?: NarvalWalletConnectParam }[] | undefined
-            const narvalParams = params?.find((p) => !!p._narval)
-            await this.initConnect({
-              chains: narvalParams?._narval?.chains,
-              provider: narvalParams?._narval?.provider,
-              access: narvalParams?._narval?.access
-            })
-            // Don't return; this will fall-through to the RPC Request Handler, which will call wallet_connect in widget & return the connected accounts.
-          } catch (error) {
-            if (error instanceof WidgetError) {
-              throw new EIP1193Error(
-                error.status as EIP1193ErrorCode,
-                error.message,
-                error.details ? { details: error.details } : undefined
-              )
-            }
-            throw error
-          }
-        }
-
-        // All methods require widget to be ready (EIP-1193 compliance)
-        if (!this.isHandshakeCompleted()) {
-          throw EIP1193Error.disconnected(
-            'Provider is disconnected from all chains. Widget must be initialized before calling this method.'
-          )
-        }
-
-        const response = await this.sendRequest<Eip1193RpcRequestData, Eip1193RpcResponseData>({
-          type: MessageType.EIP1193_RPC_REQUEST,
-          data: request,
-          timeout: null // Don't timeout rpc requests.
-        }).catch((error) => {
-          // Convert WidgetError to proper EIP-1193 error format
-          if (error instanceof WidgetError) {
-            // Use the status as the error code if it's an EIP-1193 code
-            const isEip1193Code = Object.values(EIP1193ErrorCode).includes(error.status as EIP1193ErrorCode)
-            if (isEip1193Code) {
-              throw new EIP1193Error(
-                error.status as EIP1193ErrorCode,
-                error.message,
-                error.details ? { details: error.details } : undefined
-              )
-            } else {
-              // Non-EIP-1193 errors get thrown as generic errors
-              throw new Error(error.message)
-            }
-          }
-          throw error
-        })
-
-        const rpcResponse = RpcResponse.parse(response)
-        return rpcResponse
-      }
-    }) as Narval1193Provider
-  }
-
-  /**
-   * Make a direct RPC call to a readonly RPC
-   * This is for when the Narval provider doesn't support a rpc method (i.e. eth_estimateGas)
-   */
-  private async makeReadonlyRpcCall(chainId: number, method: string, params?: unknown[]): Promise<unknown> {
-    const rpcUrl = this.readonlyRpcMap[chainId]
-    if (!rpcUrl) {
-      throw new Error(`No readonly RPC URL configured for chain ID ${chainId}`)
-    }
-
-    this.log(`Making direct RPC call to ${rpcUrl} for method ${method}:`, params)
-
-    try {
-      // Create an ox RPC transport from the HTTP endpoint
-      const transport = RpcTransport.fromHttp(rpcUrl)
-
-      // Create an EIP-1193 provider from the transport
-      const provider = Provider.from(transport)
-
-      // Make the RPC request using ox provider
-      const result = await provider.request({
-        method: method,
-        params: params || []
-      })
-
-      return result
-    } catch (error) {
-      this.log('Direct RPC call failed:', error)
-
-      // Handle ox provider errors and convert to EIP-1193 errors
-      if (error && typeof error === 'object' && 'code' in error && 'message' in error) {
-        const rpcError = error as { code?: number; message?: string; data?: unknown }
-
-        // Validate that the error code is a valid EIP-1193 error code
-        const validCodes = Object.values(EIP1193ErrorCode)
-        const errorCode =
-          rpcError.code && validCodes.includes(rpcError.code as EIP1193ErrorCode)
-            ? (rpcError.code as EIP1193ErrorCode)
-            : EIP1193ErrorCode.UNSUPPORTED_METHOD
-
-        throw new EIP1193Error(errorCode, rpcError.message || 'RPC request failed', rpcError.data)
-      }
-
-      throw new EIP1193Error(
-        EIP1193ErrorCode.UNSUPPORTED_METHOD,
-        `Direct RPC call failed: ${error instanceof Error ? error.message : String(error)}`
-      )
-    }
-  }
-
-  public setReadonlyRpcMap(readonlyRpcMap: Record<number, string>): void {
-    this.readonlyRpcMap = readonlyRpcMap
-  }
-
-  public eip1193Provider: Narval1193Provider = this.getEip1193Provider()
 }
+
+const PRODUCTION_REDIRECT_BASE_URL = 'https://api.narval.xyz'
+const SANDBOX_REDIRECT_BASE_URL = 'https://api-staging.narval.xyz'

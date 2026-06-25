@@ -3,6 +3,117 @@ import { METHODS_REQUIRING_USER_INTERACTION } from '../shared/eip1193.types.js'
 import { Account, ConnectGrantRequestAccess } from '../shared/shared.types.js'
 import { Eip1193RpcRequest, transactionSubmitRequestSchema } from './types.js'
 
+// ---------------------------------------------------------------------------
+// Solana postMessage payload schemas
+// ---------------------------------------------------------------------------
+
+/**
+ * Solana network identifier transmitted in Solana postMessage frames — the
+ * CAIP-2 `chain` value (matches the backend's wire field). Replaces the old
+ * short `cluster` form so there is one network identifier end to end.
+ */
+export const SolanaChainSchema = z.enum(['solana:mainnet', 'solana:devnet'])
+export type SolanaChainId = z.infer<typeof SolanaChainSchema>
+
+/**
+ * A base58-encoded Solana address (ed25519 public key, 32–44 base58 chars). Used
+ * for the `from` signer field carried on Solana request frames.
+ */
+export const SolanaBase58AddressSchema = z
+  .string()
+  .regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/, 'from must be a base58-encoded Solana address')
+
+/**
+ * Request payload for `solana_signAndSendTransaction`.
+ *
+ * - `from`: base58 fee-payer / signer address. AUTHORITATIVE — the widget verifies
+ *   it against the granted session accounts and signs from it; it does NOT fall
+ *   back to the active account. The SDK sets this from the Wallet Standard input.
+ * - `transaction`: base64-encoded full serialized Solana transaction.
+ * - `chain`: CAIP-2 network id (e.g. 'solana:mainnet'). Required — the widget
+ *   verifies the signer is authorised for this cluster and uses it on the wire.
+ */
+export const SolanaSignAndSendTransactionRequestData = z.object({
+  from: SolanaBase58AddressSchema,
+  transaction: z.string().min(1, 'transaction must be a non-empty base64 string'),
+  chain: SolanaChainSchema
+})
+export type SolanaSignAndSendTransactionRequestData = z.infer<typeof SolanaSignAndSendTransactionRequestData>
+
+/**
+ * Response payload for `solana_signAndSendTransaction`.
+ *
+ * - `signature`: base58-encoded transaction signature returned by the backend.
+ */
+export const SolanaSignAndSendTransactionResponseData = z.object({
+  signature: z.string().min(1)
+})
+export type SolanaSignAndSendTransactionResponseData = z.infer<typeof SolanaSignAndSendTransactionResponseData>
+
+/**
+ * Request payload for `solana_signMessage`. No network — message signing is
+ * off-chain (mirrors the backend's `SolanaSignMessageParams = { from, message }`).
+ *
+ * - `from`: base58 signer address. AUTHORITATIVE — the widget verifies it against
+ *   the granted session accounts before signing (no active-account fallback).
+ * - `message`: hex-encoded raw bytes to sign (0x prefix optional; widget normalises).
+ *
+ * Wallet Standard callers hold message bytes as Uint8Array; the parent SDK
+ * converts to a hex string before sending the postMessage frame.
+ */
+export const SolanaSignMessageRequestData = z.object({
+  from: SolanaBase58AddressSchema,
+  message: z
+    .string()
+    .min(1, 'message must be a non-empty hex string')
+    .refine((v) => /^(0x)?[0-9a-fA-F]+$/.test(v), {
+      message: 'message must be a hex string (with or without 0x prefix)'
+    })
+})
+export type SolanaSignMessageRequestData = z.infer<typeof SolanaSignMessageRequestData>
+
+/**
+ * Response payload for `solana_signMessage`.
+ *
+ * - `signature`: base58-encoded signature bytes returned by the backend.
+ */
+export const SolanaSignMessageResponseData = z.object({
+  signature: z.string().min(1)
+})
+export type SolanaSignMessageResponseData = z.infer<typeof SolanaSignMessageResponseData>
+
+/**
+ * Request payload for `solana_signTransaction`.
+ *
+ * IMPORTANT: The backend does not yet expose a `sol_signTransaction` action
+ * (sign-only, no broadcast).  This envelope is defined for protocol
+ * completeness so that both ends share the same frame shape.  The widget
+ * handler for this message type currently throws `method_not_supported`.
+ *
+ * - `transaction`: base64-encoded full serialized Solana transaction.
+ * - `chain`: optional CAIP-2 network id.
+ */
+export const SolanaSignTransactionRequestData = z.object({
+  transaction: z.string().min(1, 'transaction must be a non-empty base64 string'),
+  chain: SolanaChainSchema.optional()
+})
+export type SolanaSignTransactionRequestData = z.infer<typeof SolanaSignTransactionRequestData>
+
+/**
+ * Response payload for `solana_signTransaction` (reserved for future use).
+ *
+ * When the backend gains `sol_signTransaction`, the signed-but-unbroadcast
+ * serialized transaction will be returned here as base64.
+ */
+export const SolanaSignTransactionResponseData = z.object({
+  /**
+   * Base64-encoded signed serialized transaction.
+   * Reserved for when the backend `sol_signTransaction` action is implemented.
+   */
+  signedTransaction: z.string().min(1)
+})
+export type SolanaSignTransactionResponseData = z.infer<typeof SolanaSignTransactionResponseData>
+
 export const UiState = {
   /**
    * The window is a dialog that blocks interaction with its parent until
@@ -54,6 +165,18 @@ export const RequestType = {
 
   EIP1193_RPC_REQUEST: 'v1.eip1193.rpc.request',
   EIP1193_RPC_RESPONSE: 'v1.eip1193.rpc.response',
+
+  // Solana — Wallet Standard parallel pipeline (NAR-2652)
+  SOLANA_SIGN_AND_SEND_TRANSACTION_REQUEST: 'v1.solana.sign_and_send_transaction.request',
+  SOLANA_SIGN_AND_SEND_TRANSACTION_RESPONSE: 'v1.solana.sign_and_send_transaction.response',
+
+  SOLANA_SIGN_MESSAGE_REQUEST: 'v1.solana.sign_message.request',
+  SOLANA_SIGN_MESSAGE_RESPONSE: 'v1.solana.sign_message.response',
+
+  // Defined for protocol completeness; handler throws method_not_supported until
+  // the backend exposes sol_signTransaction (sign-only, no broadcast).
+  SOLANA_SIGN_TRANSACTION_REQUEST: 'v1.solana.sign_transaction.request',
+  SOLANA_SIGN_TRANSACTION_RESPONSE: 'v1.solana.sign_transaction.response',
 
   CLOSE_REQUEST: 'v1.widget.close.request',
   OPEN_REQUEST: 'v1.widget.open.request'
@@ -170,7 +293,11 @@ export type Eip1193RpcResponseData = z.infer<typeof Eip1193RpcResponseData>
 
 /* START_GRANT */
 export const StartGrantRequestData = z.object({
+  // chains: EVM chain IDs (eg [1, 137]). For non-EVM, use `networks`.
   chains: z.array(z.number()).optional(),
+  // networks: CAIP-2 network IDs (eg ["solana:mainnet"]). Used directly by
+  // Solana since CAIP-2 has no integer chainId. EVM callers may use either.
+  networks: z.array(z.string()).optional(),
   deepLinkToken: z.string().optional(),
   provider: z.string().optional(),
   access: z.array(ConnectGrantRequestAccess).optional()
@@ -227,7 +354,12 @@ export const dataSchemaParsers: Partial<Record<MessageType, z.ZodType<any>>> = {
   [MessageType.GET_CONNECTION_DETAILS_RESPONSE]: GetConnectionDetailsResponseData,
   [MessageType.START_GRANT_RESPONSE]: StartGrantResponseData,
   [MessageType.CONTINUE_GRANT_RESPONSE]: ContinueGrantResponseData,
-  [MessageType.EIP1193_RPC_RESPONSE]: Eip1193RpcResponseData
+  [MessageType.EIP1193_RPC_RESPONSE]: Eip1193RpcResponseData,
+
+  // Solana response parsers — used by the parent SDK to deserialise widget responses.
+  [MessageType.SOLANA_SIGN_AND_SEND_TRANSACTION_RESPONSE]: SolanaSignAndSendTransactionResponseData,
+  [MessageType.SOLANA_SIGN_MESSAGE_RESPONSE]: SolanaSignMessageResponseData,
+  [MessageType.SOLANA_SIGN_TRANSACTION_RESPONSE]: SolanaSignTransactionResponseData
 }
 
 const eip1193ShouldShowDialog = (data: Eip1193RpcRequestData | null) => {
@@ -345,5 +477,61 @@ export const iframeRequestSchema: Record<string, MessageMapType | undefined> = {
       schema: EmptyRequestData
     },
     response: null
+  },
+
+  // ---------------------------------------------------------------------------
+  // Solana — Wallet Standard parallel pipeline (NAR-2652)
+  //
+  // All three methods are async: the widget shows a confirmation dialog,
+  // the user approves/rejects, and only then does the response frame arrive.
+  // They all trigger the MODAL dialog so the user can review the operation.
+  // ---------------------------------------------------------------------------
+
+  [RequestType.SOLANA_SIGN_AND_SEND_TRANSACTION_REQUEST]: {
+    isAsync: true,
+    showDialog: true,
+    request: {
+      type: RequestType.SOLANA_SIGN_AND_SEND_TRANSACTION_REQUEST,
+      schema: SolanaSignAndSendTransactionRequestData
+    },
+    response: {
+      type: RequestType.SOLANA_SIGN_AND_SEND_TRANSACTION_RESPONSE,
+      schema: SolanaSignAndSendTransactionResponseData
+    }
+  },
+
+  [RequestType.SOLANA_SIGN_MESSAGE_REQUEST]: {
+    isAsync: true,
+    showDialog: true,
+    request: {
+      type: RequestType.SOLANA_SIGN_MESSAGE_REQUEST,
+      schema: SolanaSignMessageRequestData
+    },
+    response: {
+      type: RequestType.SOLANA_SIGN_MESSAGE_RESPONSE,
+      schema: SolanaSignMessageResponseData
+    }
+  },
+
+  /**
+   * solana_signTransaction: defined for protocol completeness.
+   *
+   * The widget handler (NAR-2651) currently throws `method_not_supported`
+   * because the backend has no `sol_signTransaction` action (sign-only, no
+   * broadcast).  The response schema is declared here so that when the backend
+   * gains this capability the SDK side is already wired up — only the handler
+   * needs to be un-stubbed.
+   */
+  [RequestType.SOLANA_SIGN_TRANSACTION_REQUEST]: {
+    isAsync: true,
+    showDialog: true,
+    request: {
+      type: RequestType.SOLANA_SIGN_TRANSACTION_REQUEST,
+      schema: SolanaSignTransactionRequestData
+    },
+    response: {
+      type: RequestType.SOLANA_SIGN_TRANSACTION_RESPONSE,
+      schema: SolanaSignTransactionResponseData
+    }
   }
 }
